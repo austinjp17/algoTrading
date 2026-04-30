@@ -953,10 +953,12 @@ impl AlphaVantageClient {
     }
 }
 
-/// Live Alpha Vantage market data source backed by daily CSV time series requests.
+/// Live Alpha Vantage market data source backed by equity CSV time series requests.
 ///
-/// Daily requests use `outputsize=compact`, which the Alpha Vantage documentation
-/// says returns the latest 100 daily data points.
+/// Based on the current Alpha Vantage documentation:
+/// - `TIME_SERIES_INTRADAY` supports `1min`, `5min`, `15min`, `30min`, and `60min`
+/// - `TIME_SERIES_DAILY` supports `outputsize=compact` for the latest 100 data points
+/// - `TIME_SERIES_WEEKLY` and `TIME_SERIES_MONTHLY` return full history
 #[derive(Debug, Clone)]
 pub struct AlphaVantageLiveDataSource {
     client: AlphaVantageClient,
@@ -977,6 +979,34 @@ impl AlphaVantageLiveDataSource {
         Ok(Self::new(AlphaVantageClient::from_env()?))
     }
 
+    fn fetch_intraday_series(
+        &self,
+        asset: &Asset,
+        interval: IntradayInterval,
+        timeframe: TimeFrame,
+        lookback: usize,
+    ) -> Result<PriceSeries, MarketDataError> {
+        let output_size = if lookback > 100 {
+            OutputSize::Full
+        } else {
+            OutputSize::Compact
+        };
+        let endpoint = self.client.time_series_intraday(
+            asset.symbol(),
+            interval,
+            IntradayOptions {
+                extended_hours: Some(false),
+                output_size: Some(output_size),
+                datatype: Some(DataType::Csv),
+                ..Default::default()
+            },
+        );
+
+        let body = self.fetch_csv(endpoint)?;
+        let bars = parse_intraday_csv(asset, &body)?;
+        self.build_series(asset, timeframe, bars, lookback)
+    }
+
     fn fetch_daily_series(
         &self,
         asset: &Asset,
@@ -990,17 +1020,54 @@ impl AlphaVantageLiveDataSource {
             },
         );
 
-        let response = self
-            .http
+        let body = self.fetch_csv(endpoint)?;
+        let bars = parse_daily_csv(asset, &body)?;
+        self.build_series(asset, TimeFrame::Daily, bars, lookback)
+    }
+
+    fn fetch_weekly_series(
+        &self,
+        asset: &Asset,
+        lookback: usize,
+    ) -> Result<PriceSeries, MarketDataError> {
+        let endpoint = self
+            .client
+            .time_series_weekly(asset.symbol(), Some(DataType::Csv));
+        let body = self.fetch_csv(endpoint)?;
+        let bars = parse_daily_csv(asset, &body)?;
+        self.build_series(asset, TimeFrame::Weekly, bars, lookback)
+    }
+
+    fn fetch_monthly_series(
+        &self,
+        asset: &Asset,
+        lookback: usize,
+    ) -> Result<PriceSeries, MarketDataError> {
+        let endpoint = self
+            .client
+            .time_series_monthly(asset.symbol(), Some(DataType::Csv));
+        let body = self.fetch_csv(endpoint)?;
+        let bars = parse_daily_csv(asset, &body)?;
+        self.build_series(asset, TimeFrame::Monthly, bars, lookback)
+    }
+
+    fn fetch_csv(&self, endpoint: AlphaVantageEndpoint) -> Result<String, MarketDataError> {
+        self.http
             .get(endpoint.url())
             .send()
             .and_then(|response| response.error_for_status())
-            .map_err(|error| MarketDataError::Source(error.to_string()))?;
-        let body = response
+            .map_err(|error| MarketDataError::Source(error.to_string()))?
             .text()
-            .map_err(|error| MarketDataError::Source(error.to_string()))?;
-        let bars = parse_daily_csv(asset, &body)?;
+            .map_err(|error| MarketDataError::Source(error.to_string()))
+    }
 
+    fn build_series(
+        &self,
+        asset: &Asset,
+        timeframe: TimeFrame,
+        bars: Vec<Bar>,
+        lookback: usize,
+    ) -> Result<PriceSeries, MarketDataError> {
         let needed = lookback.max(1);
         if bars.is_empty() {
             return Err(MarketDataError::Source(format!(
@@ -1015,7 +1082,7 @@ impl AlphaVantageLiveDataSource {
             bars
         };
 
-        Ok(PriceSeries::new(asset.clone(), TimeFrame::Daily, trimmed))
+        Ok(PriceSeries::new(asset.clone(), timeframe, trimmed))
     }
 }
 
@@ -1027,9 +1094,38 @@ impl MarketDataSource for AlphaVantageLiveDataSource {
         lookback: usize,
     ) -> Result<PriceSeries, MarketDataError> {
         match timeframe {
+            TimeFrame::Minutes(1) => {
+                self.fetch_intraday_series(asset, IntradayInterval::OneMinute, timeframe, lookback)
+            }
+            TimeFrame::Minutes(5) => self.fetch_intraday_series(
+                asset,
+                IntradayInterval::FiveMinutes,
+                timeframe,
+                lookback,
+            ),
+            TimeFrame::Minutes(15) => self.fetch_intraday_series(
+                asset,
+                IntradayInterval::FifteenMinutes,
+                timeframe,
+                lookback,
+            ),
+            TimeFrame::Minutes(30) => self.fetch_intraday_series(
+                asset,
+                IntradayInterval::ThirtyMinutes,
+                timeframe,
+                lookback,
+            ),
+            TimeFrame::Minutes(60) | TimeFrame::Hourly => self.fetch_intraday_series(
+                asset,
+                IntradayInterval::SixtyMinutes,
+                timeframe,
+                lookback,
+            ),
             TimeFrame::Daily => self.fetch_daily_series(asset, lookback),
+            TimeFrame::Weekly => self.fetch_weekly_series(asset, lookback),
+            TimeFrame::Monthly => self.fetch_monthly_series(asset, lookback),
             unsupported => Err(MarketDataError::Source(format!(
-                "AlphaVantageLiveDataSource currently supports only daily data, not {unsupported:?}"
+                "AlphaVantageLiveDataSource does not support the requested timeframe {unsupported:?}"
             ))),
         }
     }
@@ -1817,6 +1913,18 @@ fn encode_query(value: &str) -> String {
 }
 
 fn parse_daily_csv(asset: &Asset, csv: &str) -> Result<Vec<Bar>, MarketDataError> {
+    parse_price_csv(asset, csv, parse_yyyymmdd)
+}
+
+fn parse_intraday_csv(asset: &Asset, csv: &str) -> Result<Vec<Bar>, MarketDataError> {
+    parse_price_csv(asset, csv, parse_yyyymmdd_hhmmss)
+}
+
+fn parse_price_csv(
+    asset: &Asset,
+    csv: &str,
+    parse_timestamp: fn(&str) -> Result<i64, MarketDataError>,
+) -> Result<Vec<Bar>, MarketDataError> {
     let mut lines = csv.lines();
     let header = lines.next().ok_or_else(|| {
         MarketDataError::Source("Alpha Vantage CSV response was empty".to_string())
@@ -1843,7 +1951,7 @@ fn parse_daily_csv(asset: &Asset, csv: &str) -> Result<Vec<Bar>, MarketDataError
             )));
         }
 
-        let timestamp = parse_yyyymmdd(columns[0])?;
+        let timestamp = parse_timestamp(columns[0])?;
         let open = parse_f64(columns[1], "open")?;
         let high = parse_f64(columns[2], "high")?;
         let low = parse_f64(columns[3], "low")?;
@@ -1861,6 +1969,15 @@ fn parse_yyyymmdd(value: &str) -> Result<i64, MarketDataError> {
     normalized.parse::<i64>().map_err(|error| {
         MarketDataError::Source(format!(
             "failed to parse Alpha Vantage date `{value}`: {error}"
+        ))
+    })
+}
+
+fn parse_yyyymmdd_hhmmss(value: &str) -> Result<i64, MarketDataError> {
+    let normalized = value.replace(['-', ' ', ':'], "");
+    normalized.parse::<i64>().map_err(|error| {
+        MarketDataError::Source(format!(
+            "failed to parse Alpha Vantage datetime `{value}`: {error}"
         ))
     })
 }
@@ -1930,5 +2047,15 @@ mod tests {
             endpoint.url(),
             "https://www.alphavantage.co/query?function=MACD&symbol=IBM&interval=daily&series_type=close&fastperiod=12&slowperiod=26&signalperiod=9&apikey=test-key"
         );
+    }
+
+    #[test]
+    fn parses_intraday_csv_rows() {
+        let csv = "timestamp,open,high,low,close,volume\n2026-04-29 15:30:00,100.0,101.0,99.0,100.5,12345\n";
+        let bars = parse_intraday_csv(&Asset::new("IBM"), csv).unwrap();
+
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].timestamp, 20260429153000);
+        assert_eq!(bars[0].close, 100.5);
     }
 }

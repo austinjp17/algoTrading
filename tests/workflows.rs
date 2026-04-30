@@ -64,12 +64,16 @@ fn strategy_keeps_open_position_when_no_sell_signal_occurs() {
     let report = strategy.run().unwrap();
 
     assert!(report.trades.is_empty());
-    let open_position = report
-        .open_positions
-        .get("AAPL")
-        .expect("expected open AAPL position");
-    assert_eq!(open_position.entry_time, 3);
-    assert_eq!(open_position.entry_price, 7.0);
+    assert_eq!(report.stats.open_positions, 1);
+    assert_eq!(report.candles.len(), 2);
+    assert!(!report.indicators.is_empty());
+    assert!(!report.equity_curve.is_empty());
+    assert!(
+        report
+            .logs
+            .iter()
+            .any(|log| log.message.contains("carried open long AAPL"))
+    );
 }
 
 fn series(symbol: &str, timeframe: TimeFrame, closes: &[f64]) -> PriceSeries {

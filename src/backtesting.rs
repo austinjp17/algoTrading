@@ -1,6 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
-use crate::indicators::{EvaluationContext, SignalRule, prepare_data};
+use crate::indicators::{
+    EvaluationContext, PreparedCandleSeries, PreparedIndicatorSeries, SignalRule, prepare_data,
+};
 use crate::market::{Asset, AssetUniverse, MarketDataError, MarketDataSource, TimeFrame};
 
 /// Long-only strategy using shared asset and indicator rule objects.
@@ -71,6 +73,7 @@ impl Strategy {
             .as_ref()
             .ok_or_else(|| MarketDataError::Source("strategy must be initialized".to_string()))?;
         let mut trades = Vec::new();
+        let mut logs = Vec::new();
         let mut open_positions = HashMap::new();
 
         for asset in &self.targets {
@@ -88,6 +91,12 @@ impl Strategy {
                             entry_time: timestamp,
                             entry_price: close,
                         });
+                        logs.push(BacktestLog {
+                            timestamp,
+                            asset: Some(asset.clone()),
+                            event: BacktestLogEvent::Buy,
+                            message: format!("entered long {} at {}", asset.symbol(), close),
+                        });
                     }
                     Some(open) if self.sell_logic.evaluate(&ctx)? => {
                         trades.push(Trade {
@@ -98,6 +107,12 @@ impl Strategy {
                             exit_price: close,
                             return_pct: (close - open.entry_price) / open.entry_price,
                         });
+                        logs.push(BacktestLog {
+                            timestamp,
+                            asset: Some(asset.clone()),
+                            event: BacktestLogEvent::Sell,
+                            message: format!("exited long {} at {}", asset.symbol(), close),
+                        });
                         position = None;
                     }
                     _ => {}
@@ -105,13 +120,38 @@ impl Strategy {
             }
 
             if let Some(open) = position {
+                logs.push(BacktestLog {
+                    timestamp: open.entry_time,
+                    asset: Some(open.asset.clone()),
+                    event: BacktestLogEvent::OpenPosition,
+                    message: format!(
+                        "carried open long {} from {} at {}",
+                        open.asset.symbol(),
+                        open.entry_time,
+                        open.entry_price
+                    ),
+                });
                 open_positions.insert(asset.symbol().to_string(), open);
             }
         }
 
+        let open_positions = open_positions.into_values().collect::<Vec<_>>();
+        let equity_curve = build_equity_curve(
+            data,
+            &self.targets,
+            self.primary_timeframe,
+            &trades,
+            &open_positions,
+        )?;
+        let stats = build_stats(&equity_curve, &trades, &open_positions);
+
         Ok(BacktestReport {
+            equity_curve,
             trades,
-            open_positions,
+            candles: data.candle_series(),
+            indicators: data.indicator_series(),
+            stats,
+            logs,
         })
     }
 }
@@ -135,11 +175,184 @@ pub struct OpenPosition {
     pub entry_price: f64,
 }
 
-/// Backtest output containing closed trades and remaining open positions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EquityPoint {
+    pub timestamp: i64,
+    pub equity: f64,
+    pub realized_pnl: f64,
+    pub unrealized_pnl: f64,
+    pub open_positions: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BacktestLogEvent {
+    Buy,
+    Sell,
+    OpenPosition,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BacktestLog {
+    pub timestamp: i64,
+    pub asset: Option<Asset>,
+    pub event: BacktestLogEvent,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BacktestStats {
+    pub total_trades: usize,
+    pub winning_trades: usize,
+    pub losing_trades: usize,
+    pub open_positions: usize,
+    pub win_rate: f64,
+    pub realized_pnl: f64,
+    pub unrealized_pnl: f64,
+    pub total_pnl: f64,
+    pub average_trade_return_pct: f64,
+    pub max_drawdown: f64,
+}
+
+impl Default for BacktestStats {
+    fn default() -> Self {
+        Self {
+            total_trades: 0,
+            winning_trades: 0,
+            losing_trades: 0,
+            open_positions: 0,
+            win_rate: 0.0,
+            realized_pnl: 0.0,
+            unrealized_pnl: 0.0,
+            total_pnl: 0.0,
+            average_trade_return_pct: 0.0,
+            max_drawdown: 0.0,
+        }
+    }
+}
+
+/// Backtest output including trades, candles, indicators, stats, and logs.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BacktestReport {
+    pub equity_curve: Vec<EquityPoint>,
     pub trades: Vec<Trade>,
-    pub open_positions: HashMap<String, OpenPosition>,
+    pub candles: Vec<PreparedCandleSeries>,
+    pub indicators: Vec<PreparedIndicatorSeries>,
+    pub stats: BacktestStats,
+    pub logs: Vec<BacktestLog>,
+}
+
+fn build_equity_curve(
+    data: &crate::indicators::PreparedData,
+    targets: &[Asset],
+    timeframe: TimeFrame,
+    trades: &[Trade],
+    open_positions: &[OpenPosition],
+) -> Result<Vec<EquityPoint>, MarketDataError> {
+    let mut timestamps = BTreeSet::new();
+    for asset in targets {
+        for timestamp in data.timestamps(asset, timeframe)? {
+            timestamps.insert(timestamp);
+        }
+    }
+
+    let mut curve = Vec::new();
+    for timestamp in timestamps {
+        let realized_pnl = trades
+            .iter()
+            .filter(|trade| trade.exit_time <= timestamp)
+            .map(|trade| trade.exit_price - trade.entry_price)
+            .sum::<f64>();
+
+        let trade_unrealized = trades
+            .iter()
+            .filter(|trade| trade.entry_time <= timestamp && timestamp < trade.exit_time)
+            .map(|trade| {
+                data.close_at_or_before(&trade.asset, timeframe, timestamp)
+                    .map(|close| close - trade.entry_price)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .sum::<f64>();
+
+        let open_unrealized = open_positions
+            .iter()
+            .filter(|position| position.entry_time <= timestamp)
+            .map(|position| {
+                data.close_at_or_before(&position.asset, timeframe, timestamp)
+                    .map(|close| close - position.entry_price)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .sum::<f64>();
+
+        let open_trade_count = trades
+            .iter()
+            .filter(|trade| trade.entry_time <= timestamp && timestamp < trade.exit_time)
+            .count()
+            + open_positions
+                .iter()
+                .filter(|position| position.entry_time <= timestamp)
+                .count();
+        let unrealized_pnl = trade_unrealized + open_unrealized;
+
+        curve.push(EquityPoint {
+            timestamp,
+            equity: realized_pnl + unrealized_pnl,
+            realized_pnl,
+            unrealized_pnl,
+            open_positions: open_trade_count,
+        });
+    }
+
+    Ok(curve)
+}
+
+fn build_stats(
+    equity_curve: &[EquityPoint],
+    trades: &[Trade],
+    open_positions: &[OpenPosition],
+) -> BacktestStats {
+    let winning_trades = trades.iter().filter(|trade| trade.return_pct > 0.0).count();
+    let losing_trades = trades.iter().filter(|trade| trade.return_pct < 0.0).count();
+    let average_trade_return_pct = if trades.is_empty() {
+        0.0
+    } else {
+        trades.iter().map(|trade| trade.return_pct).sum::<f64>() / trades.len() as f64
+    };
+    let realized_pnl = trades
+        .iter()
+        .map(|trade| trade.exit_price - trade.entry_price)
+        .sum::<f64>();
+    let unrealized_pnl = equity_curve
+        .last()
+        .map(|point| point.unrealized_pnl)
+        .unwrap_or(0.0);
+    let total_pnl = realized_pnl + unrealized_pnl;
+    let win_rate = if trades.is_empty() {
+        0.0
+    } else {
+        winning_trades as f64 / trades.len() as f64
+    };
+
+    let mut peak: f64 = 0.0;
+    let mut max_drawdown: f64 = 0.0;
+    for point in equity_curve {
+        peak = peak.max(point.equity);
+        max_drawdown = max_drawdown.max(peak - point.equity);
+    }
+
+    BacktestStats {
+        total_trades: trades.len(),
+        winning_trades,
+        losing_trades,
+        open_positions: open_positions.len(),
+        win_rate,
+        realized_pnl,
+        unrealized_pnl,
+        total_pnl,
+        average_trade_return_pct,
+        max_drawdown,
+    }
 }
 
 #[cfg(test)]
@@ -177,6 +390,12 @@ mod tests {
         assert_eq!(report.trades[0].asset, Asset::new("AAPL"));
         assert_eq!(report.trades[0].entry_time, 3);
         assert_eq!(report.trades[0].exit_time, 4);
+        assert_eq!(report.stats.total_trades, 1);
+        assert_eq!(report.stats.open_positions, 0);
+        assert!(!report.candles.is_empty());
+        assert!(!report.indicators.is_empty());
+        assert!(!report.equity_curve.is_empty());
+        assert_eq!(report.logs.len(), 2);
     }
 
     fn series(symbol: &str, timeframe: TimeFrame, closes: &[f64]) -> PriceSeries {

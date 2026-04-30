@@ -29,11 +29,22 @@ fn runs_google_daily_sma_cross_strategy_over_latest_hundred_days() {
             .iter()
             .all(|trade| trade.asset.symbol() == "GOOGL")
     );
-    assert!(report.open_positions.keys().all(|symbol| symbol == "GOOGL"));
+    assert!(
+        report
+            .candles
+            .iter()
+            .all(|series| series.asset.symbol() == "GOOGL")
+    );
+    assert!(
+        report
+            .indicators
+            .iter()
+            .all(|indicator| indicator.asset.symbol() == "GOOGL")
+    );
 
     println!(
         "GOOGL daily 20 SMA cross over latest 100 days: {} closed trades, {} open positions",
         report.trades.len(),
-        report.open_positions.len()
+        report.stats.open_positions
     );
 }

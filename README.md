@@ -4,7 +4,7 @@ Rust market screening and backtesting primitives built around a shared indicator
 
 ## Current Modules
 
-- `data_layer`: Alpha Vantage endpoint builders plus a live daily `MarketDataSource`
+- `data_layer`: Alpha Vantage endpoint builders plus a live Alpha Vantage `MarketDataSource`
 - `market`: shared asset, bar, timeframe, and price-series objects
 - `indicators`: indicator definitions and boolean rule composition
 - `screening`: screener execution over an asset universe
@@ -87,9 +87,14 @@ println!("{}", endpoint.url());
 
 Current live support:
 
+- intraday equity bars for `1min`, `5min`, `15min`, `30min`, and `60min`
+- `Hourly` mapped to Alpha Vantage `60min` intraday bars
 - daily equity bars
+- weekly equity bars
+- monthly equity bars
 - CSV response parsing
 - `outputsize=compact` for the latest 100 daily data points
+- `outputsize=compact` or `full` for intraday bars depending on requested lookback
 
 ## Market Objects
 
@@ -167,7 +172,23 @@ let mut strategy = Strategy::new(vec!["GOOGL"], buy_logic, sell_logic)
 
 // strategy.initialize(&source)?;
 // let report = strategy.run()?;
+//
+// report.equity_curve
+// report.trades
+// report.candles
+// report.indicators
+// report.stats
+// report.logs
 ```
+
+`BacktestReport` now returns:
+
+- `equity_curve`: portfolio PnL/equity points over the backtest timeline
+- `trades`: closed trades
+- `candles`: underlying price series used by the backtest
+- `indicators`: precomputed indicator value vectors used by the rules
+- `stats`: summary metrics such as trade counts, win rate, PnL, and drawdown
+- `logs`: buy, sell, and carried-open-position events
 
 Live daily strategy test already in the repo:
 
@@ -182,12 +203,31 @@ That test:
 - buys when price crosses above the 20-day SMA
 - sells when price crosses back below the 20-day SMA
 
+Live timeframe coverage tests already in the repo:
+
+```bash
+cargo test --test live_all_timeframes -- --ignored --nocapture
+```
+
+Those tests cover:
+
+- `Daily`
+- `Weekly`
+- `Monthly`
+- `Minutes(1)`
+- `Minutes(5)`
+- `Minutes(15)`
+- `Minutes(30)`
+- `Minutes(60)`
+- `Hourly`
+
 ## Notes On Live Tests
 
 - Alpha Vantage rate limits still apply
 - live results will change over time
 - ignored tests are intended to be run on demand
 - if the API key is not set, env-backed tests fall back cleanly in the standard suite
+- Alpha Vantage currently documents `TIME_SERIES_INTRADAY` as a premium endpoint, so the intraday live test may require a premium plan
 
 ## Useful Commands
 
@@ -221,15 +261,20 @@ Run the live Google daily strategy:
 cargo test --test live_google_strategy -- --ignored --nocapture
 ```
 
+Run the live all-timeframes fetch tests:
+
+```bash
+cargo test --test live_all_timeframes -- --ignored --nocapture
+```
+
 ## Limitations
 
 Current limitations in the codebase:
 
-- live Alpha Vantage fetching is currently daily-only
 - backtesting is currently long-only
 - there is no portfolio sizing or cash management layer yet
 - there is no order book, slippage, fee, or fill model yet
-- the live data parser is intentionally narrow and only covers the CSV formats in use now
+- the live data parser is intentionally narrow and only covers the equity CSV formats in use now
 
 ## Relevant Files
 
@@ -240,3 +285,4 @@ Current limitations in the codebase:
 - [src/backtesting.rs](src/backtesting.rs)
 - [tests/live_top_50_screener.rs](tests/live_top_50_screener.rs)
 - [tests/live_google_strategy.rs](tests/live_google_strategy.rs)
+- [tests/live_all_timeframes.rs](tests/live_all_timeframes.rs)

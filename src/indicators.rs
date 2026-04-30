@@ -70,6 +70,15 @@ impl Indicator {
     pub(crate) fn timeframe(&self) -> TimeFrame {
         self.timeframe
     }
+
+    pub(crate) fn label(&self) -> String {
+        match &self.kind {
+            IndicatorKind::Close => format!("close({:?})", self.timeframe),
+            IndicatorKind::Sma { period } => format!("sma({}, {:?})", period, self.timeframe),
+            IndicatorKind::Ema { period } => format!("ema({}, {:?})", period, self.timeframe),
+            IndicatorKind::Rsi { period } => format!("rsi({}, {:?})", period, self.timeframe),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -331,6 +340,27 @@ pub struct PreparedData {
     values: HashMap<IndicatorKey, Vec<IndicatorPoint>>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedCandleSeries {
+    pub asset: Asset,
+    pub timeframe: TimeFrame,
+    pub bars: Vec<Bar>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedIndicatorValue {
+    pub timestamp: i64,
+    pub value: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedIndicatorSeries {
+    pub asset: Asset,
+    pub timeframe: TimeFrame,
+    pub label: String,
+    pub values: Vec<PreparedIndicatorValue>,
+}
+
 impl PreparedData {
     /// Returns the latest timestamp available for `asset` across `timeframes`.
     pub fn latest_timestamp(&self, asset: &Asset, timeframes: &[TimeFrame]) -> Option<i64> {
@@ -382,6 +412,54 @@ impl PreparedData {
             })?;
 
         Ok(series.bars().iter().map(|bar| bar.timestamp).collect())
+    }
+
+    pub fn candle_series(&self) -> Vec<PreparedCandleSeries> {
+        let mut candles = self
+            .prices
+            .values()
+            .map(|series| PreparedCandleSeries {
+                asset: series.asset().clone(),
+                timeframe: series.timeframe(),
+                bars: series.bars().to_vec(),
+            })
+            .collect::<Vec<_>>();
+
+        candles.sort_by(|left, right| {
+            left.asset
+                .symbol()
+                .cmp(right.asset.symbol())
+                .then(left.timeframe.cmp(&right.timeframe))
+        });
+        candles
+    }
+
+    pub fn indicator_series(&self) -> Vec<PreparedIndicatorSeries> {
+        let mut indicators = self
+            .values
+            .iter()
+            .map(|(key, values)| PreparedIndicatorSeries {
+                asset: Asset::new(key.symbol.clone()),
+                timeframe: key.indicator.timeframe(),
+                label: key.indicator.label(),
+                values: values
+                    .iter()
+                    .map(|value| PreparedIndicatorValue {
+                        timestamp: value.timestamp,
+                        value: value.value,
+                    })
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+
+        indicators.sort_by(|left, right| {
+            left.asset
+                .symbol()
+                .cmp(right.asset.symbol())
+                .then(left.timeframe.cmp(&right.timeframe))
+                .then(left.label.cmp(&right.label))
+        });
+        indicators
     }
 }
 
