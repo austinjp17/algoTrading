@@ -23,9 +23,9 @@ pub const API_KEY_ENV: &str = "ALPHAVANTAGE_API_KEY";
 /// Secondary environment variable checked by `AlphaVantageClient::from_env`.
 pub const API_KEY_ENV_ALIAS: &str = "ALPHA_VANTAGE_API_KEY";
 /// Environment variable that overrides the per-minute live request limit.
-pub const CALLS_PER_MINUTE_ENV: &str = "cpm";
+pub const CALLS_PER_MINUTE_ENV: &str = "CPM";
 /// Environment variable that overrides the per-second live request limit.
-pub const CALLS_PER_SECOND_ENV: &str = "cps";
+pub const CALLS_PER_SECOND_ENV: &str = "CPS";
 /// Environment variable that enables verbose live-response debug logging.
 pub const LIVE_DEBUG_ENV: &str = "ALPHAVANTAGE_DEBUG";
 /// Default live request cap per minute.

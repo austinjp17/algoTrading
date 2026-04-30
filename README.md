@@ -34,14 +34,14 @@ export ALPHA_VANTAGE_API_KEY="your_key_here"
 Optional live-request rate-limit overrides:
 
 ```bash
-export cpm="20"
-export cps="5"
+export CPM="20"
+export CPS="5"
 ```
 
 Defaults:
 
-- `cpm`: `20`
-- `cps`: `5`
+- `CPM`: `20`
+- `CPS`: `5`
 
 ## Install And Build
 
@@ -172,7 +172,7 @@ That test:
 ## Backtesting Example
 
 ```rust
-use backtesting_v6::backtesting::Strategy;
+use backtesting_v6::backtesting::{PositionSizing, Strategy};
 use backtesting_v6::indicators::{close, sma};
 use backtesting_v6::market::TimeFrame;
 
@@ -180,6 +180,8 @@ let buy_logic = close(TimeFrame::Daily).crosses_above(sma(20, TimeFrame::Daily))
 let sell_logic = close(TimeFrame::Daily).crosses_below(sma(20, TimeFrame::Daily));
 
 let mut strategy = Strategy::new(vec!["GOOGL"], buy_logic, sell_logic)
+    .with_starting_capital(100_000.0)
+    .with_position_sizing(PositionSizing::PercentOfCash(0.10))
     .with_primary_timeframe(TimeFrame::Daily)
     .with_history_bars(100);
 
@@ -187,21 +189,32 @@ let mut strategy = Strategy::new(vec!["GOOGL"], buy_logic, sell_logic)
 // let report = strategy.run()?;
 //
 // report.equity_curve
+// report.account_equity_curve
 // report.trades
 // report.candles
 // report.indicators
+// report.cash_balance
 // report.stats
 // report.logs
 ```
 
 `BacktestReport` now returns:
 
-- `equity_curve`: portfolio PnL/equity points over the backtest timeline
+- `equity_curve`: PnL-only curve over the backtest timeline
+- `account_equity_curve`: true account-equity curve with cash balance and marked-to-market open positions
 - `trades`: closed trades
 - `candles`: underlying price series used by the backtest
 - `indicators`: precomputed indicator value vectors used by the rules
+- `cash_balance`: ending cash balance
 - `stats`: summary metrics such as trade counts, win rate, PnL, and drawdown
-- `logs`: buy, sell, and carried-open-position events
+- `logs`: buy, sell, skipped-buy, and carried-open-position events
+
+Strategy configuration now includes:
+
+- starting capital
+- position sizing
+- primary timeframe
+- requested history bars
 
 Live daily strategy test already in the repo:
 
@@ -237,7 +250,7 @@ Those tests cover:
 ## Notes On Live Tests
 
 - Alpha Vantage rate limits still apply
-- the live client enforces its own throttle using `cpm` and `cps`, defaulting to `20/min` and `5/sec`
+- the live client enforces its own throttle using `CPM` and `CPS`, defaulting to `20/min` and `5/sec`
 - live results will change over time
 - ignored tests are intended to be run on demand
 - if the API key is not set, env-backed tests fall back cleanly in the standard suite
