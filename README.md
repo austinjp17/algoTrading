@@ -31,6 +31,18 @@ or
 export ALPHA_VANTAGE_API_KEY="your_key_here"
 ```
 
+Optional live-request rate-limit overrides:
+
+```bash
+export cpm="20"
+export cps="5"
+```
+
+Defaults:
+
+- `cpm`: `20`
+- `cps`: `5`
+
 ## Install And Build
 
 ```bash
@@ -95,6 +107,7 @@ Current live support:
 - CSV response parsing
 - `outputsize=compact` for the latest 100 daily data points
 - `outputsize=compact` or `full` for intraday bars depending on requested lookback
+- in-process rate limiting at `20` calls per minute and `5` calls per second by default
 
 ## Market Objects
 
@@ -224,6 +237,7 @@ Those tests cover:
 ## Notes On Live Tests
 
 - Alpha Vantage rate limits still apply
+- the live client enforces its own throttle using `cpm` and `cps`, defaulting to `20/min` and `5/sec`
 - live results will change over time
 - ignored tests are intended to be run on demand
 - if the API key is not set, env-backed tests fall back cleanly in the standard suite
@@ -265,6 +279,12 @@ Run the live all-timeframes fetch tests:
 
 ```bash
 cargo test --test live_all_timeframes -- --ignored --nocapture
+```
+
+Debug unexpected Alpha Vantage responses during live tests:
+
+```bash
+ALPHAVANTAGE_DEBUG=1 cargo test --test live_all_timeframes -- --ignored --nocapture
 ```
 
 ## Limitations

@@ -4,9 +4,13 @@
 //! or `ALPHA_VANTAGE_API_KEY`. It does not execute HTTP requests, which keeps the
 //! data layer independent of a specific async runtime or HTTP client.
 
+use std::collections::VecDeque;
 use std::env;
 use std::error::Error;
 use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use reqwest::blocking::Client as HttpClient;
 
@@ -18,6 +22,16 @@ pub const DEFAULT_BASE_URL: &str = "https://www.alphavantage.co/query";
 pub const API_KEY_ENV: &str = "ALPHAVANTAGE_API_KEY";
 /// Secondary environment variable checked by `AlphaVantageClient::from_env`.
 pub const API_KEY_ENV_ALIAS: &str = "ALPHA_VANTAGE_API_KEY";
+/// Environment variable that overrides the per-minute live request limit.
+pub const CALLS_PER_MINUTE_ENV: &str = "cpm";
+/// Environment variable that overrides the per-second live request limit.
+pub const CALLS_PER_SECOND_ENV: &str = "cps";
+/// Environment variable that enables verbose live-response debug logging.
+pub const LIVE_DEBUG_ENV: &str = "ALPHAVANTAGE_DEBUG";
+/// Default live request cap per minute.
+pub const DEFAULT_CALLS_PER_MINUTE: usize = 20;
+/// Default live request cap per second.
+pub const DEFAULT_CALLS_PER_SECOND: usize = 5;
 
 /// Errors returned while configuring Alpha Vantage access.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -963,6 +977,7 @@ impl AlphaVantageClient {
 pub struct AlphaVantageLiveDataSource {
     client: AlphaVantageClient,
     http: HttpClient,
+    rate_limiter: Arc<Mutex<AlphaVantageRateLimiter>>,
 }
 
 impl AlphaVantageLiveDataSource {
@@ -971,12 +986,35 @@ impl AlphaVantageLiveDataSource {
         Self {
             client,
             http: HttpClient::new(),
+            rate_limiter: Arc::new(Mutex::new(AlphaVantageRateLimiter::new(
+                DEFAULT_CALLS_PER_MINUTE,
+                DEFAULT_CALLS_PER_SECOND,
+            ))),
         }
     }
 
     /// Creates a live data source from `ALPHAVANTAGE_API_KEY` or `ALPHA_VANTAGE_API_KEY`.
     pub fn from_env() -> Result<Self, AlphaVantageError> {
-        Ok(Self::new(AlphaVantageClient::from_env()?))
+        let calls_per_minute = parse_rate_limit_value(
+            env::var(CALLS_PER_MINUTE_ENV).ok().as_deref(),
+            DEFAULT_CALLS_PER_MINUTE,
+        );
+        let calls_per_second = parse_rate_limit_value(
+            env::var(CALLS_PER_SECOND_ENV).ok().as_deref(),
+            DEFAULT_CALLS_PER_SECOND,
+        );
+
+        Ok(Self::new(AlphaVantageClient::from_env()?)
+            .with_rate_limits(calls_per_minute, calls_per_second))
+    }
+
+    /// Overrides the live request rate limits.
+    pub fn with_rate_limits(mut self, calls_per_minute: usize, calls_per_second: usize) -> Self {
+        self.rate_limiter = Arc::new(Mutex::new(AlphaVantageRateLimiter::new(
+            calls_per_minute,
+            calls_per_second,
+        )));
+        self
     }
 
     fn fetch_intraday_series(
@@ -1052,13 +1090,44 @@ impl AlphaVantageLiveDataSource {
     }
 
     fn fetch_csv(&self, endpoint: AlphaVantageEndpoint) -> Result<String, MarketDataError> {
-        self.http
-            .get(endpoint.url())
+        self.acquire_rate_limit()?;
+        let url = endpoint.url();
+        let body = self
+            .http
+            .get(&url)
             .send()
             .and_then(|response| response.error_for_status())
             .map_err(|error| MarketDataError::Source(error.to_string()))?
             .text()
-            .map_err(|error| MarketDataError::Source(error.to_string()))
+            .map_err(|error| MarketDataError::Source(error.to_string()))?;
+
+        if live_debug_enabled() {
+            eprintln!("[alphavantage debug] url={}", redact_apikey_from_url(&url));
+            eprintln!(
+                "[alphavantage debug] response-preview={}",
+                response_preview(&body, 600)
+            );
+        }
+
+        Ok(body)
+    }
+
+    fn acquire_rate_limit(&self) -> Result<(), MarketDataError> {
+        loop {
+            let wait_duration = {
+                let mut limiter = self.rate_limiter.lock().map_err(|error| {
+                    MarketDataError::Source(format!(
+                        "failed to lock Alpha Vantage rate limiter: {error}"
+                    ))
+                })?;
+                limiter.acquire_or_wait(Instant::now())
+            };
+
+            match wait_duration {
+                Some(duration) => thread::sleep(duration),
+                None => return Ok(()),
+            }
+        }
     }
 
     fn build_series(
@@ -1127,6 +1196,77 @@ impl MarketDataSource for AlphaVantageLiveDataSource {
             unsupported => Err(MarketDataError::Source(format!(
                 "AlphaVantageLiveDataSource does not support the requested timeframe {unsupported:?}"
             ))),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AlphaVantageRateLimiter {
+    calls_per_minute: usize,
+    calls_per_second: usize,
+    minute_window: VecDeque<Instant>,
+    second_window: VecDeque<Instant>,
+}
+
+impl AlphaVantageRateLimiter {
+    fn new(calls_per_minute: usize, calls_per_second: usize) -> Self {
+        Self {
+            calls_per_minute: calls_per_minute.max(1),
+            calls_per_second: calls_per_second.max(1),
+            minute_window: VecDeque::new(),
+            second_window: VecDeque::new(),
+        }
+    }
+
+    fn acquire_or_wait(&mut self, now: Instant) -> Option<Duration> {
+        self.prune(now);
+
+        let minute_wait = if self.minute_window.len() >= self.calls_per_minute {
+            self.minute_window
+                .front()
+                .map(|instant| now.duration_since(*instant))
+                .map(|elapsed| Duration::from_secs(60).saturating_sub(elapsed))
+                .filter(|duration| !duration.is_zero())
+        } else {
+            None
+        };
+
+        let second_wait = if self.second_window.len() >= self.calls_per_second {
+            self.second_window
+                .front()
+                .map(|instant| now.duration_since(*instant))
+                .map(|elapsed| Duration::from_secs(1).saturating_sub(elapsed))
+                .filter(|duration| !duration.is_zero())
+        } else {
+            None
+        };
+
+        match (minute_wait, second_wait) {
+            (None, None) => {
+                self.minute_window.push_back(now);
+                self.second_window.push_back(now);
+                None
+            }
+            (Some(wait), None) | (None, Some(wait)) => Some(wait),
+            (Some(minute_wait), Some(second_wait)) => Some(minute_wait.max(second_wait)),
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while self
+            .minute_window
+            .front()
+            .is_some_and(|instant| now.duration_since(*instant) >= Duration::from_secs(60))
+        {
+            self.minute_window.pop_front();
+        }
+
+        while self
+            .second_window
+            .front()
+            .is_some_and(|instant| now.duration_since(*instant) >= Duration::from_secs(1))
+        {
+            self.second_window.pop_front();
         }
     }
 }
@@ -1912,6 +2052,40 @@ fn encode_query(value: &str) -> String {
     encoded
 }
 
+fn parse_rate_limit_value(value: Option<&str>, default: usize) -> usize {
+    value
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
+fn live_debug_enabled() -> bool {
+    env::var(LIVE_DEBUG_ENV)
+        .ok()
+        .map(|value| {
+            let value = value.trim().to_ascii_lowercase();
+            value == "1" || value == "true" || value == "yes" || value == "on"
+        })
+        .unwrap_or(false)
+}
+
+fn response_preview(body: &str, max_chars: usize) -> String {
+    let mut preview = body.chars().take(max_chars).collect::<String>();
+    preview = preview.replace('\n', "\\n").replace('\r', "\\r");
+    if body.chars().count() > max_chars {
+        preview.push_str("...");
+    }
+    preview
+}
+
+fn redact_apikey_from_url(url: &str) -> String {
+    if let Some((prefix, _)) = url.split_once("apikey=") {
+        format!("{prefix}apikey=REDACTED")
+    } else {
+        url.to_string()
+    }
+}
+
 fn parse_daily_csv(asset: &Asset, csv: &str) -> Result<Vec<Bar>, MarketDataError> {
     parse_price_csv(asset, csv, parse_yyyymmdd)
 }
@@ -1932,8 +2106,10 @@ fn parse_price_csv(
 
     if !header.starts_with("timestamp,open,high,low,close,volume") {
         return Err(MarketDataError::Source(format!(
-            "unexpected Alpha Vantage CSV header for {}: {header}",
-            asset.symbol()
+            "unexpected Alpha Vantage CSV header for {}: {} | preview: {}",
+            asset.symbol(),
+            header,
+            response_preview(csv, 600)
         )));
     }
 
@@ -2057,5 +2233,58 @@ mod tests {
         assert_eq!(bars.len(), 1);
         assert_eq!(bars[0].timestamp, 20260429153000);
         assert_eq!(bars[0].close, 100.5);
+    }
+
+    #[test]
+    fn parses_rate_limit_values_with_defaults() {
+        assert_eq!(
+            parse_rate_limit_value(Some("25"), DEFAULT_CALLS_PER_MINUTE),
+            25
+        );
+        assert_eq!(
+            parse_rate_limit_value(Some("0"), DEFAULT_CALLS_PER_MINUTE),
+            DEFAULT_CALLS_PER_MINUTE
+        );
+        assert_eq!(
+            parse_rate_limit_value(Some("invalid"), DEFAULT_CALLS_PER_SECOND),
+            DEFAULT_CALLS_PER_SECOND
+        );
+        assert_eq!(
+            parse_rate_limit_value(None, DEFAULT_CALLS_PER_SECOND),
+            DEFAULT_CALLS_PER_SECOND
+        );
+    }
+
+    #[test]
+    fn second_rate_limit_waits_when_window_is_full() {
+        let mut limiter = AlphaVantageRateLimiter::new(20, 2);
+        let now = Instant::now();
+
+        assert_eq!(limiter.acquire_or_wait(now), None);
+        assert_eq!(
+            limiter.acquire_or_wait(now + Duration::from_millis(100)),
+            None
+        );
+
+        let wait = limiter
+            .acquire_or_wait(now + Duration::from_millis(200))
+            .expect("expected second-window wait");
+        assert!(wait <= Duration::from_millis(800));
+        assert!(wait > Duration::from_millis(0));
+    }
+
+    #[test]
+    fn minute_rate_limit_waits_when_window_is_full() {
+        let mut limiter = AlphaVantageRateLimiter::new(2, 5);
+        let now = Instant::now();
+
+        assert_eq!(limiter.acquire_or_wait(now), None);
+        assert_eq!(limiter.acquire_or_wait(now + Duration::from_secs(10)), None);
+
+        let wait = limiter
+            .acquire_or_wait(now + Duration::from_secs(20))
+            .expect("expected minute-window wait");
+        assert!(wait <= Duration::from_secs(40));
+        assert!(wait > Duration::from_secs(0));
     }
 }
